@@ -222,11 +222,8 @@ class LocalFilterVpnService : VpnService() {
     private fun findUpstreamDnsServer(): Inet4Address? {
         val connectivityManager =
             getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val candidates = buildList {
-            getUnderlyingNetworks()?.let(::addAll)
-            @Suppress("DEPRECATION")
-            addAll(connectivityManager.allNetworks)
-        }.distinct()
+        @Suppress("DEPRECATION")
+        val candidates: List<Network> = connectivityManager.allNetworks.toList()
 
         for (network: Network in candidates) {
             val capabilities = connectivityManager.getNetworkCapabilities(network)
