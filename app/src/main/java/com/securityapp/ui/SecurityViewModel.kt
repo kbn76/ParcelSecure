@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.securityapp.data.PostureReport
+import com.securityapp.data.RemoteApiKeys
 import com.securityapp.data.RiskLevel
 import com.securityapp.data.SecurityAlert
 import com.securityapp.data.SecurityMode
@@ -23,6 +24,8 @@ import java.util.UUID
 data class SecurityUiState(
     val mode: SecurityMode = SecurityMode.STANDBY,
     val onboardingCompleted: Boolean = false,
+    val remoteApiKeys: RemoteApiKeys = RemoteApiKeys(),
+    val clipboardRiskMonitoringEnabled: Boolean = false,
     val postureReport: PostureReport? = null,
     val vaultItems: List<VaultItemMeta> = emptyList(),
     val alerts: List<SecurityAlert> = emptyList(),
@@ -50,6 +53,32 @@ class SecurityViewModel(application: Application) : AndroidViewModel(application
                     mutableState.update { it.copy(onboardingCompleted = completed) }
                 }
         }
+        viewModelScope.launch {
+            setupPreferences.remoteApiKeys
+                .catch { error ->
+                    addAlert(
+                        title = "API key settings unavailable",
+                        description = error.message ?: "Could not read remote lookup settings.",
+                    )
+                    emit(RemoteApiKeys())
+                }
+                .collect { keys ->
+                    mutableState.update { it.copy(remoteApiKeys = keys) }
+                }
+        }
+        viewModelScope.launch {
+            setupPreferences.clipboardRiskMonitoringEnabled
+                .catch { error ->
+                    addAlert(
+                        title = "Clipboard monitor setting unavailable",
+                        description = error.message ?: "Could not read the clipboard-monitor setting.",
+                    )
+                    emit(false)
+                }
+                .collect { enabled ->
+                    mutableState.update { it.copy(clipboardRiskMonitoringEnabled = enabled) }
+                }
+        }
         refreshPosture()
     }
 
@@ -74,12 +103,51 @@ class SecurityViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun saveRemoteApiKeys(keys: RemoteApiKeys) {
+        viewModelScope.launch {
+            try {
+                setupPreferences.setRemoteApiKeys(keys)
+            } catch (error: Exception) {
+                addAlert(
+                    title = "API key settings could not be saved",
+                    description = error.message ?: "Please try again.",
+                )
+            }
+        }
+    }
+
+    fun setClipboardRiskMonitoringEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            try {
+                setupPreferences.setClipboardRiskMonitoringEnabled(enabled)
+            } catch (error: Exception) {
+                addAlert(
+                    title = "Clipboard monitor setting could not be saved",
+                    description = error.message ?: "Please try again.",
+                )
+            }
+        }
+    }
+
     fun refreshPosture() {
         viewModelScope.launch {
             mutableState.update { it.copy(isRefreshingPosture = true) }
             try {
                 val report = withContext(Dispatchers.IO) { postureChecker.check() }
                 mutableState.update { it.copy(postureReport = report) }
+                addAlerts(
+                    report.findings
+                        .filterNot { it == NO_POSTURE_ISSUES }
+                        .map { finding ->
+                            SecurityAlert(
+                                id = "posture:${finding.lowercase().replace(Regex("[^a-z0-9]+"), "-")}",
+                                title = "Device posture finding",
+                                description = finding,
+                                riskLevel = report.riskLevel,
+                                timestamp = report.checkedAt,
+                            )
+                        },
+                )
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -133,7 +201,7 @@ class SecurityViewModel(application: Application) : AndroidViewModel(application
 
     fun addAlerts(alerts: Iterable<SecurityAlert>) {
         mutableState.update { current ->
-            current.copy(alerts = (current.alerts + alerts).takeLast(MAX_ALERTS))
+            current.copy(alerts = (current.alerts + alerts).distinctBy(SecurityAlert::id).takeLast(MAX_ALERTS))
         }
     }
 
@@ -143,5 +211,6 @@ class SecurityViewModel(application: Application) : AndroidViewModel(application
 
     private companion object {
         const val MAX_ALERTS = 200
+        const val NO_POSTURE_ISSUES = "No posture issues were detected."
     }
 }

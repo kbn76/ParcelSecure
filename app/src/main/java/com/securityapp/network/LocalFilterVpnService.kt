@@ -165,6 +165,17 @@ class LocalFilterVpnService : VpnService() {
     private fun inspectPacket(packet: ByteArray, output: FileOutputStream) {
         val ipv4 = parseIpv4Packet(packet) ?: return
         val destinationAddress = ipv4.destinationAddress.toIpv4String()
+        if (ipv4.protocol == IP_PROTOCOL_TCP) {
+            val tcp = parseTcpPacket(packet, ipv4) ?: return
+            if (tcp.destinationPort == DNS_OVER_TLS_PORT) return
+            if (tcp.destinationPort == HTTPS_PORT) {
+                val sni = packet.copyOfRange(tcp.payloadOffset, tcp.payloadOffset + tcp.payloadLength)
+                    .let(::parseClientHelloSni)
+                if (sni != null && normalizeDomain(sni)?.let(::isBlockedDomain) == true) return
+            }
+            if (destinationAddress in blockedIpv4Addresses) return
+            return
+        }
         if (destinationAddress in blockedIpv4Addresses) return
         if (ipv4.protocol != IP_PROTOCOL_UDP) return
 
@@ -272,6 +283,74 @@ class LocalFilterVpnService : VpnService() {
             payloadOffset = offset + UDP_HEADER_SIZE,
             payloadLength = udpLength - UDP_HEADER_SIZE,
         )
+    }
+
+    private fun parseTcpPacket(packet: ByteArray, ipv4: Ipv4Packet): TcpPacket? {
+        val offset = ipv4.headerLength
+        if (ipv4.totalLength < offset + TCP_MIN_HEADER_SIZE) return null
+        val headerLength = ((packet[offset + TCP_DATA_OFFSET_INDEX].toInt() ushr TCP_DATA_OFFSET_SHIFT) and 0x0f) * 4
+        if (headerLength < TCP_MIN_HEADER_SIZE || offset + headerLength > ipv4.totalLength) return null
+        return TcpPacket(
+            destinationPort = readUnsignedShort(packet, offset + TCP_DESTINATION_PORT_OFFSET),
+            payloadOffset = offset + headerLength,
+            payloadLength = ipv4.totalLength - offset - headerLength,
+        )
+    }
+
+    private fun parseClientHelloSni(payload: ByteArray): String? {
+        if (payload.size < TLS_RECORD_HEADER_SIZE + TLS_HANDSHAKE_HEADER_SIZE) return null
+        if ((payload[0].toInt() and 0xff) != TLS_HANDSHAKE_RECORD_TYPE) return null
+        if ((payload[1].toInt() and 0xff) != TLS_MAJOR_VERSION) return null
+
+        val recordLength = readUnsignedShort(payload, TLS_RECORD_LENGTH_OFFSET)
+        if (recordLength + TLS_RECORD_HEADER_SIZE > payload.size) return null
+        val handshakeOffset = TLS_RECORD_HEADER_SIZE
+        if ((payload[handshakeOffset].toInt() and 0xff) != TLS_CLIENT_HELLO_TYPE) return null
+        val handshakeLength = ((payload[handshakeOffset + 1].toInt() and 0xff) shl 16) or
+            ((payload[handshakeOffset + 2].toInt() and 0xff) shl 8) or
+            (payload[handshakeOffset + 3].toInt() and 0xff)
+        val handshakeEnd = handshakeOffset + TLS_HANDSHAKE_HEADER_SIZE + handshakeLength
+        if (handshakeEnd > TLS_RECORD_HEADER_SIZE + recordLength) return null
+
+        var offset = handshakeOffset + TLS_HANDSHAKE_HEADER_SIZE
+        if (offset + TLS_CLIENT_VERSION_RANDOM_SIZE + 1 > handshakeEnd) return null
+        offset += TLS_CLIENT_VERSION_RANDOM_SIZE
+        offset += payload[offset].toInt() and 0xff
+        if (offset + 2 > handshakeEnd) return null
+        val cipherSuitesLength = readUnsignedShort(payload, offset)
+        offset += 2 + cipherSuitesLength
+        if (offset + 1 > handshakeEnd) return null
+        val compressionMethodsLength = payload[offset++].toInt() and 0xff
+        offset += compressionMethodsLength
+        if (offset + 2 > handshakeEnd) return null
+        val extensionsLength = readUnsignedShort(payload, offset)
+        offset += 2
+        val extensionsEnd = (offset + extensionsLength).coerceAtMost(handshakeEnd)
+
+        while (offset + TLS_EXTENSION_HEADER_SIZE <= extensionsEnd) {
+            val extensionType = readUnsignedShort(payload, offset)
+            val extensionLength = readUnsignedShort(payload, offset + 2)
+            val extensionData = offset + TLS_EXTENSION_HEADER_SIZE
+            val extensionEnd = extensionData + extensionLength
+            if (extensionEnd > extensionsEnd) return null
+            if (extensionType == TLS_SERVER_NAME_EXTENSION && extensionLength >= TLS_SERVER_NAME_MIN_SIZE) {
+                val namesEnd = extensionData + 2 + readUnsignedShort(payload, extensionData)
+                var nameOffset = extensionData + 2
+                while (nameOffset + TLS_SERVER_NAME_ENTRY_HEADER_SIZE <= minOf(namesEnd, extensionEnd)) {
+                    val nameType = payload[nameOffset].toInt() and 0xff
+                    val nameLength = readUnsignedShort(payload, nameOffset + 1)
+                    nameOffset += TLS_SERVER_NAME_ENTRY_HEADER_SIZE
+                    if (nameOffset + nameLength > minOf(namesEnd, extensionEnd)) return null
+                    if (nameType == TLS_HOST_NAME_TYPE) {
+                        return String(payload, nameOffset, nameLength, Charsets.US_ASCII)
+                    }
+                    nameOffset += nameLength
+                }
+                return null
+            }
+            offset = extensionEnd
+        }
+        return null
     }
 
     private fun parseDnsQuestionName(dnsPacket: ByteArray): String? {
@@ -386,7 +465,7 @@ class LocalFilterVpnService : VpnService() {
 
     private fun loadBlockedDomains(): Set<String> {
         // Load normalized domain entries from a local threat feed or maintained blocklist here.
-        return PLACEHOLDER_BLOCKED_DOMAINS
+        return LocalDomainBlocklist.domains
     }
 
     private fun stopFiltering() {
@@ -418,6 +497,12 @@ class LocalFilterVpnService : VpnService() {
         val payloadLength: Int,
     )
 
+    private data class TcpPacket(
+        val destinationPort: Int,
+        val payloadOffset: Int,
+        val payloadLength: Int,
+    )
+
     private companion object {
         const val ACTION_STOP = LOCAL_FILTER_ACTION_STOP
         const val NOTIFICATION_CHANNEL_ID = "parcelsecure_local_filter"
@@ -435,8 +520,15 @@ class LocalFilterVpnService : VpnService() {
         const val IPV4_DONT_FRAGMENT_HIGH = 0x40
         const val IPV4_OCTET_COUNT = 4
         const val IP_PROTOCOL_UDP = 17
+        const val IP_PROTOCOL_TCP = 6
         const val UDP_HEADER_SIZE = 8
         const val DNS_PORT = 53
+        const val DNS_OVER_TLS_PORT = 853
+        const val HTTPS_PORT = 443
+        const val TCP_MIN_HEADER_SIZE = 20
+        const val TCP_DATA_OFFSET_INDEX = 12
+        const val TCP_DATA_OFFSET_SHIFT = 4
+        const val TCP_DESTINATION_PORT_OFFSET = 2
         const val DNS_HEADER_SIZE = 12
         const val DNS_QUESTION_TRAILER_SIZE = 4
         const val DNS_COMPRESSION_MASK = 0xc0
@@ -448,8 +540,19 @@ class LocalFilterVpnService : VpnService() {
         const val MAX_DNS_PACKET_SIZE = 4096
         const val DNS_TIMEOUT_MS = 2500
         const val DEFAULT_TTL = 64
+        const val TLS_RECORD_HEADER_SIZE = 5
+        const val TLS_HANDSHAKE_HEADER_SIZE = 4
+        const val TLS_HANDSHAKE_RECORD_TYPE = 22
+        const val TLS_MAJOR_VERSION = 3
+        const val TLS_RECORD_LENGTH_OFFSET = 3
+        const val TLS_CLIENT_HELLO_TYPE = 1
+        const val TLS_CLIENT_VERSION_RANDOM_SIZE = 34
+        const val TLS_EXTENSION_HEADER_SIZE = 4
+        const val TLS_SERVER_NAME_EXTENSION = 0
+        const val TLS_SERVER_NAME_MIN_SIZE = 5
+        const val TLS_SERVER_NAME_ENTRY_HEADER_SIZE = 3
+        const val TLS_HOST_NAME_TYPE = 0
 
         val PLACEHOLDER_BLOCKED_IPV4_ADDRESSES = setOf("203.0.113.10")
-        val PLACEHOLDER_BLOCKED_DOMAINS = setOf("malware.example.invalid")
     }
 }

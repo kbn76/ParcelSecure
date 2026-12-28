@@ -11,6 +11,11 @@ enum class RiskLevel {
     HIGH,
 }
 
+data class RemoteApiKeys(
+    val malwareBazaar: String = "",
+    val virusTotal: String = "",
+)
+
 data class LayerStatus(
     val name: String,
     val description: String,

@@ -17,6 +17,7 @@ import java.io.InputStream
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.util.UUID
+import java.util.Properties
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -46,17 +47,41 @@ class VaultCrypto(context: Context) {
             if (!temporaryFile.renameTo(encryptedFile)) {
                 throw IOException("Could not finalize encrypted vault item")
             }
-            completed = true
-            return VaultItemMeta(
+            val item = VaultItemMeta(
                 id = id,
                 originalName = metadata.displayName,
                 mimeType = metadata.mimeType,
                 sizeBytes = plainSize,
                 encryptedAt = System.currentTimeMillis(),
             )
+            writeMetadata(item)
+            completed = true
+            return item
         } finally {
-            if (!completed) temporaryFile.delete()
+            if (!completed) {
+                temporaryFile.delete()
+                encryptedFile.delete()
+            }
         }
+    }
+
+    fun listVaultItems(): List<VaultItemMeta> {
+        val directory = vaultDirectory()
+        return directory.listFiles { file -> file.isFile && file.extension == VAULT_EXTENSION }
+            .orEmpty()
+            .mapNotNull { encryptedFile ->
+                val id = encryptedFile.nameWithoutExtension
+                if (!ITEM_ID_PATTERN.matches(id)) return@mapNotNull null
+                readMetadata(File(directory, "$id.$METADATA_EXTENSION")) ?: VaultItemMeta(
+                    id = id,
+                    originalName = id,
+                    mimeType = DEFAULT_MIME_TYPE,
+                    sizeBytes = (encryptedFile.length() - FILE_HEADER_LENGTH - GCM_TAG_LENGTH_BYTES)
+                        .coerceAtLeast(0L),
+                    encryptedAt = encryptedFile.lastModified(),
+                )
+            }
+            .sortedByDescending(VaultItemMeta::encryptedAt)
     }
 
     @Throws(IOException::class, GeneralSecurityException::class)
@@ -207,6 +232,43 @@ class VaultCrypto(context: Context) {
         return directory
     }
 
+    private fun writeMetadata(item: VaultItemMeta) {
+        val directory = vaultDirectory()
+        val metadataFile = File(directory, "${item.id}.$METADATA_EXTENSION")
+        val temporaryFile = File(directory, ".${item.id}.$METADATA_EXTENSION.tmp")
+        val properties = Properties().apply {
+            setProperty("originalName", item.originalName)
+            setProperty("mimeType", item.mimeType)
+            setProperty("sizeBytes", item.sizeBytes.toString())
+            setProperty("encryptedAt", item.encryptedAt.toString())
+        }
+        try {
+            FileOutputStream(temporaryFile).use { output ->
+                properties.store(output, null)
+                output.fd.sync()
+            }
+            if (!temporaryFile.renameTo(metadataFile)) {
+                throw IOException("Could not save vault item metadata")
+            }
+        } finally {
+            temporaryFile.delete()
+        }
+    }
+
+    private fun readMetadata(metadataFile: File): VaultItemMeta? {
+        if (!metadataFile.isFile) return null
+        return runCatching {
+            val properties = Properties().apply { metadataFile.inputStream().use(::load) }
+            VaultItemMeta(
+                id = metadataFile.nameWithoutExtension,
+                originalName = properties.getProperty("originalName") ?: return null,
+                mimeType = properties.getProperty("mimeType") ?: DEFAULT_MIME_TYPE,
+                sizeBytes = properties.getProperty("sizeBytes")?.toLongOrNull() ?: return null,
+                encryptedAt = properties.getProperty("encryptedAt")?.toLongOrNull() ?: return null,
+            )
+        }.getOrNull()
+    }
+
     private fun readFully(input: InputStream, destination: ByteArray) {
         var offset = 0
         while (offset < destination.size) {
@@ -234,11 +296,13 @@ class VaultCrypto(context: Context) {
         private const val VAULT_DIRECTORY_NAME = "vault"
         private const val RESTORED_DIRECTORY_NAME = "restored"
         private const val VAULT_EXTENSION = "psv"
+        private const val METADATA_EXTENSION = "meta"
         private const val DEFAULT_MIME_TYPE = "application/octet-stream"
         private const val DEFAULT_RESTORED_NAME = "restored-media"
         private const val AES_KEY_SIZE_BITS = 256
         private const val GCM_IV_LENGTH = 12
         private const val GCM_TAG_LENGTH_BITS = 128
+        private const val GCM_TAG_LENGTH_BYTES = GCM_TAG_LENGTH_BITS / 8
         private const val FILE_HEADER_LENGTH = 20
         private const val COPY_BUFFER_SIZE = 64 * 1024
         private const val MAX_FILE_NAME_LENGTH = 120
