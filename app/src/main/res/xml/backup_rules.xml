@@ -1,0 +1,11 @@
+<full-backup-content>
+    <exclude
+        domain="file"
+        path="vault/" />
+    <exclude
+        domain="file"
+        path="datastore/setup_preferences.preferences_pb" />
+    <exclude
+        domain="sharedpref"
+        path="setup_preferences.xml" />
+</full-backup-content>

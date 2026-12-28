@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.ParcelSecure" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#4EDBD2</item>
+        <item name="android:statusBarColor">#101619</item>
+        <item name="android:navigationBarColor">#101619</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>
