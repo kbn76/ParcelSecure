@@ -80,6 +80,7 @@ class MainActivity : AppCompatActivity() {
     private var vaultUnlocked by mutableStateOf(false)
     private var showApiKeySettings by mutableStateOf(false)
     private var startVpnAfterConsent = false
+    private var lastClipboardWarningAt = 0L
     private var mediaObserver: MediaAutoEncryptObserver? = null
     private var apkAutoScanObserver: ApkAutoScanObserver? = null
 
@@ -395,7 +396,7 @@ class MainActivity : AppCompatActivity() {
                         title = "APK scan could not complete",
                         description = error.message ?: "The selected package could not be inspected.",
                     )
-                    Toast.makeText(this, error.message ?: "APK scan failed", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, error.message ?: "APK scan failed", Toast.LENGTH_LONG).show()
                 }
             } finally {
                 temporaryApk.delete()
@@ -492,7 +493,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 val restored = vaultCrypto.restoreToVault(item)
                 runOnUiThread {
-                    Toast.makeText(this, "Restored to ${restored.name}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, "Restored to ${restored.name}", Toast.LENGTH_LONG).show()
                 }
             } catch (error: Exception) {
                 runOnUiThread {
